@@ -22,6 +22,12 @@ type Config struct {
 	MaxConcurentRequests int      `json:"max_concurrent_requests"`
 }
 
+type WrappedResponse struct {
+	Success  int    `json:"success"` // 1 or 0
+	Response string `json:"response,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 var activeRequests int
 var mu sync.Mutex
 var isHandleFuncReguster bool
@@ -105,7 +111,7 @@ func handler(w http.ResponseWriter, r *http.Request, config *Config, activeReque
 		Timeout: time.Duration(config.Timeout) * time.Second,
 	}
 
-	ch := make(chan []byte, len(config.URLs))
+	ch := make(chan WrappedResponse, len(config.URLs))
 	var wg sync.WaitGroup
 
 	for _, url := range config.URLs {
@@ -116,9 +122,9 @@ func handler(w http.ResponseWriter, r *http.Request, config *Config, activeReque
 	wg.Wait()
 	close(ch)
 
-	response := make([]string, 0, len(ch))
+	response := make([]WrappedResponse, 0, len(ch))
 	for responseChan := range ch {
-		response = append(response, string(responseChan))
+		response = append(response, responseChan)
 	}
 
 	jsonData, err := json.Marshal(response)
@@ -130,14 +136,14 @@ func handler(w http.ResponseWriter, r *http.Request, config *Config, activeReque
 	w.Write([]byte(jsonData))
 }
 
-func fetch(ctx context.Context, url string, body []byte, client *http.Client, ch chan<- []byte, wg *sync.WaitGroup) {
+func fetch(ctx context.Context, url string, body []byte, client *http.Client, ch chan<- WrappedResponse, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(body))
 	if err != nil {
 		msg := fmt.Sprintf("Error creating request: %s", err.Error())
 		slog.Error(msg)
-		ch <- []byte(msg)
+		ch <- errorResponse(msg)
 		return
 	}
 
@@ -145,7 +151,7 @@ func fetch(ctx context.Context, url string, body []byte, client *http.Client, ch
 	if err != nil {
 		msg := fmt.Sprintf("Error fetching %s: %s", url, err.Error())
 		slog.Error(msg)
-		ch <- []byte(msg)
+		ch <- errorResponse(msg)
 		return
 	}
 	defer resp.Body.Close()
@@ -154,16 +160,30 @@ func fetch(ctx context.Context, url string, body []byte, client *http.Client, ch
 	if err != nil {
 		msg := fmt.Sprintf("Error reading response from %s: %s", url, err.Error())
 		slog.Error(msg)
-		ch <- []byte(msg)
+		ch <- errorResponse(msg)
 		return
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		msg := fmt.Sprintf("Response code: %d %s: %s", resp.StatusCode, url, bodyResp)
 		slog.Error(msg)
-		ch <- []byte(msg)
+		ch <- errorResponse(msg)
 		return
 	}
 
-	ch <- bodyResp
+	ch <- successResponse(bodyResp)
+}
+
+func successResponse(resp json.RawMessage) WrappedResponse {
+	return WrappedResponse{
+		Success:  1,
+		Response: string(resp),
+	}
+}
+
+func errorResponse(errText string) WrappedResponse {
+	return WrappedResponse{
+		Success: 0,
+		Error:   errText,
+	}
 }
